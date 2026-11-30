@@ -61,7 +61,6 @@ def classify_move(pct):
 
 
 def fetch_quote(symbol, name, is_us=True, is_yield=False, show_pts=False, lock_prev_close_intraday=False):
-    # 週一早上對齊上週五收盤（3天前）；週日對齊週五（2天前）；其餘對齊前一日
     if now_tw.weekday() == 0:
         expected_us_date = (now_tw - datetime.timedelta(days=3)).date()
     elif now_tw.weekday() == 6:
@@ -77,7 +76,6 @@ def fetch_quote(symbol, name, is_us=True, is_yield=False, show_pts=False, lock_p
         if hist.empty:
             raise ValueError("No valid close prices")
 
-        # 若在台股盤中（09:00-13:35）手動執行，略過尚未收盤的當日 K 棒，避免與昨日籌碼時間錯位
         if lock_prev_close_intraday and len(hist) >= 2:
             if hist.index[-1].date() == now_tw.date() and (now_tw.hour < 13 or (now_tw.hour == 13 and now_tw.minute < 35)):
                 hist = hist.iloc[:-1]
@@ -85,7 +83,6 @@ def fetch_quote(symbol, name, is_us=True, is_yield=False, show_pts=False, lock_p
         last_val = float(hist["Close"].iloc[-1])
         last_date = hist.index[-1].date()
 
-        # 若該對應交易日遇美國國定假日休市，則如實顯示休市
         if is_us and last_date < expected_us_date:
             return {
                 "name": name,
@@ -351,11 +348,12 @@ def fetch_taifex_foreign_oi():
 
 
 def fetch_taifex_night():
-    """期交所台指期盤後（夜盤）最新報價；週一上午顯示週六 05:00 收盤基準並明確加註"""
+    """期交所台指期盤後（夜盤）最新報價；嚴格比對歸屬交易日，絕不拿前一日舊夜盤冒充"""
     is_monday_pre = (now_tw.weekday() == 0 and now_tw.hour < 15)
     badge_prefix = "週六收 " if is_monday_pre else ""
+    expected_attr_date = now_tw.date()
 
-    # 1. 優先：期交所即時報價 API（僅限非週一上午，避免抓到空值）
+    # 1. 優先：期交所即時報價 API（週二至週六清晨 05:00-08:30 仍保有當晚最新收盤價）
     if not is_monday_pre:
         try:
             payload = {
@@ -399,9 +397,53 @@ def fetch_taifex_night():
                 }
             raise ValueError("No active night TXF quote in MIS")
         except Exception as e:
-            print(f"[WARN] TAIFEX MIS night failed, fallback to OpenAPI: {e}")
+            print(f"[WARN] TAIFEX MIS night failed, trying after-hours report: {e}")
 
-    # 2. 期交所官方 OpenAPI 每日行情（抓取最新交易日之 TX 近月盤後收盤價，欄位為 Last 與 %）
+    # 2. 期交所盤後專屬行情 CSV（依歸屬交易日查詢 MarketCode=1 盤後時段，週一早上即有週六 05:00 收盤）
+    try:
+        q_date = expected_attr_date.strftime("%Y/%m/%d")
+        r = requests.post(
+            "https://www.taifex.com.tw/cht/3/futDailyMarketDown",
+            data={
+                "down_type": "1",
+                "commodity_id": "TX",
+                "queryDate": q_date,
+                "MarketCode": "1",
+            },
+            headers=HTTP_HEADERS,
+            timeout=15,
+        )
+        r.raise_for_status()
+        text = r.content.decode("cp950", errors="ignore")
+        rows = list(csv.reader(io.StringIO(text)))
+        if len(rows) >= 2:
+            valid_csv_rows = []
+            for row in rows[1:]:
+                if len(row) >= 9 and row[0].strip() == q_date and row[1].strip() == "TX" and "/" not in row[2]:
+                    last_p = row[6].replace(",", "").strip()
+                    if last_p not in ("", "-"):
+                        valid_csv_rows.append(row)
+            if valid_csv_rows:
+                valid_csv_rows.sort(key=lambda x: x[2].strip())
+                best = valid_csv_rows[0]
+                last_val = float(best[6].replace(",", "").strip())
+                diff_str = best[7].replace(",", "").replace("▲", "").replace("▼", "-").strip()
+                pct_str = best[8].replace("%", "").replace(",", "").replace("▲", "").replace("▼", "-").strip()
+                diff_val = float(diff_str) if diff_str not in ("", "-") else 0.0
+                pct_val = float(pct_str) if pct_str not in ("", "-") else 0.0
+                trend = "up" if diff_val > 0 else ("down" if diff_val < 0 else "flat")
+                return {
+                    "value": f"{last_val:,.0f}",
+                    "unit": "點",
+                    "badge": f"{badge_prefix}{diff_val:+,.0f}點 ({pct_val:+.2f}%)",
+                    "trend": trend,
+                    "is_extreme": abs(pct_val) >= 2.0,
+                }
+        raise ValueError(f"No matching after-hours CSV row for {q_date}")
+    except Exception as e:
+        print(f"[WARN] TAIFEX CSV night failed, trying OpenAPI with strict date check: {e}")
+
+    # 3. 備援：期交所 OpenAPI 每日行情（嚴格檢查 Date 必須等於 expected_attr_date，避免抓到前一日舊夜盤）
     try:
         r = requests.get(
             "https://openapi.taifex.com.tw/v1/DailyMarketReportFut",
@@ -410,14 +452,17 @@ def fetch_taifex_night():
         )
         r.raise_for_status()
         data = r.json()
+        expected_ymd = expected_attr_date.strftime("%Y%m%d")
         valid_rows = []
         for row in data:
+            d_clean = re.sub(r"\D", "", str(row.get("Date", "")))
             contract = str(row.get("Contract", "")).strip()
             month = str(row.get("ContractMonth(Week)", "")).strip()
             session = str(row.get("TradingSession", "")).strip()
             last_p = str(row.get("Last", "")).strip()
             if (
-                contract == "TX"
+                d_clean == expected_ymd
+                and contract == "TX"
                 and "/" not in month
                 and ("盤後" in session or "after" in session.lower())
                 and last_p not in ("", "-")
@@ -425,12 +470,7 @@ def fetch_taifex_night():
                 valid_rows.append(row)
 
         if valid_rows:
-            valid_rows.sort(
-                key=lambda x: (
-                    -int(re.sub(r"\D", "", str(x.get("Date", "0"))) or 0),
-                    str(x.get("ContractMonth(Week)", "")),
-                )
-            )
+            valid_rows.sort(key=lambda x: str(x.get("ContractMonth(Week)", "")))
             target_row = valid_rows[0]
             last_val = float(str(target_row["Last"]).replace(",", "").strip())
             diff_str = str(target_row.get("Change", "0")).replace(",", "").strip()
@@ -445,14 +485,14 @@ def fetch_taifex_night():
                 "trend": trend,
                 "is_extreme": abs(pct_val) >= 2.0,
             }
-        raise ValueError("No TX after-hours row with valid Last price found in OpenAPI")
+        raise ValueError(f"OpenAPI date does not match {expected_ymd} (avoiding stale data)")
     except Exception as e:
-        print(f"[WARN] TAIFEX OpenAPI night fallback failed: {e}")
+        print(f"[WARN] TAIFEX OpenAPI night fallback skipped: {e}")
 
     return {
-        "value": "休市／待開盤",
+        "value": "待更新",
         "unit": "",
-        "badge": "暫無夜盤報價",
+        "badge": "夜盤資料待更新",
         "trend": "flat",
         "is_extreme": False,
     }
