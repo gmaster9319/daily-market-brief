@@ -22,6 +22,7 @@ today_str = now_tw.strftime("%Y/%m/%d")
 today_md = now_tw.strftime("%m/%d")
 weekday_map = ["一", "二", "三", "四", "五", "六", "日"]
 weekday_str = weekday_map[now_tw.weekday()]
+is_monday = (now_tw.weekday() == 0)
 
 MODELS = ["gemini-4-hydrogen", "gemini-3.8-flash", "gemini-3.5-flash-lite"]
 HTTP_HEADERS = {
@@ -60,7 +61,14 @@ def classify_move(pct):
 
 
 def fetch_quote(symbol, name, is_us=True, is_yield=False, show_pts=False, lock_prev_close_intraday=False):
-    expected_us_date = (now_tw - datetime.timedelta(days=1)).date()
+    # 週一早上對齊上週五收盤（3天前）；週日對齊週五（2天前）；其餘對齊前一日
+    if now_tw.weekday() == 0:
+        expected_us_date = (now_tw - datetime.timedelta(days=3)).date()
+    elif now_tw.weekday() == 6:
+        expected_us_date = (now_tw - datetime.timedelta(days=2)).date()
+    else:
+        expected_us_date = (now_tw - datetime.timedelta(days=1)).date()
+
     try:
         hist = yf.Ticker(symbol).history(period="7d")
         if hist is None or hist.empty:
@@ -77,7 +85,8 @@ def fetch_quote(symbol, name, is_us=True, is_yield=False, show_pts=False, lock_p
         last_val = float(hist["Close"].iloc[-1])
         last_date = hist.index[-1].date()
 
-        if is_us and (now_tw.weekday() in (0, 6) or last_date < expected_us_date):
+        # 若該對應交易日遇美國國定假日休市，則如實顯示休市
+        if is_us and last_date < expected_us_date:
             return {
                 "name": name,
                 "value": "休市",
@@ -128,6 +137,45 @@ def fetch_quote(symbol, name, is_us=True, is_yield=False, show_pts=False, lock_p
             "pct_num": 0.0,
             "date": "--",
         }
+
+
+def fetch_twse_index():
+    """優先直連證交所 FMTQIK 官方 API 抓台灣加權指數，避免 yfinance 更新延遲"""
+    try:
+        r = requests.get(
+            "https://www.twse.com.tw/rwd/zh/afterTrading/FMTQIK?response=json",
+            headers=HTTP_HEADERS,
+            timeout=15,
+        )
+        r.raise_for_status()
+        j = r.json()
+        if j.get("stat") != "OK" or not j.get("data"):
+            raise ValueError(f"TWSE FMTQIK stat={j.get('stat')}")
+
+        last_row = j["data"][-1]
+        date_parts = str(last_row[0]).strip().split("/")
+        d_fmt = f"{int(date_parts[1]):02d}/{int(date_parts[2]):02d}" if len(date_parts) == 3 else "--"
+
+        last_val = float(str(last_row[4]).replace(",", ""))
+        diff = float(str(last_row[5]).replace(",", ""))
+        prev_val = last_val - diff
+        pct = (diff / prev_val * 100.0) if prev_val else 0.0
+        trend = "up" if pct > 0.01 else ("down" if pct < -0.01 else "flat")
+
+        return {
+            "name": "台灣加權指數",
+            "value": f"{last_val:,.2f}",
+            "change": f"{pct:+.2f}%",
+            "pts": f"({diff:+,.0f}點)" if abs(diff) >= 1 else "",
+            "status": classify_move(pct),
+            "trend": trend,
+            "is_extreme": abs(pct) >= 2.5,
+            "pct_num": abs(pct),
+            "date": d_fmt,
+        }
+    except Exception as e:
+        print(f"[WARN] TWSE FMTQIK failed, fallback to yfinance: {e}")
+        return fetch_quote("^TWII", "台灣加權指數", is_us=False, show_pts=True, lock_prev_close_intraday=True)
 
 
 def fetch_twse_spot():
@@ -192,8 +240,54 @@ def fetch_twse_spot():
         }
 
 
+def _format_oi_result(net_oi, d_fmt):
+    status = "淨多單" if net_oi > 0 else ("淨空單" if net_oi < 0 else "中性")
+    is_alert = net_oi <= -40000
+    if net_oi <= -100000:
+        note = f"資料日 {d_fmt} ・ 突破十萬口警戒"
+    elif net_oi <= -40000:
+        note = f"資料日 {d_fmt} ・ 逾四萬口高空單警戒"
+    else:
+        note = f"資料日 {d_fmt} ・ 外資期貨{status}"
+
+    return {
+        "title": f"外資台指期{status}",
+        "value": f"{abs(net_oi):,}",
+        "unit": "口",
+        "badge": "警戒" if is_alert else status,
+        "is_alert": is_alert,
+        "note": note,
+        "raw_net": net_oi,
+    }
+
+
 def fetch_taifex_foreign_oi():
-    """期交所外資台指期未平倉淨口數（含自動重試與 20 秒逾時）"""
+    """優先使用期交所官方 OpenAPI 抓外資台指期未平倉，失敗再退回 CSV"""
+    try:
+        r = requests.get(
+            "https://openapi.taifex.com.tw/v1/MarketDataOfMajorInstitutionalTradersDetailsOfFuturesContractsBytheDate",
+            headers=HTTP_HEADERS,
+            timeout=20,
+        )
+        r.raise_for_status()
+        data = r.json()
+        latest_item = None
+        for item in data:
+            contract = str(item.get("ContractCode") or item.get("Contract") or "")
+            trader = str(item.get("Item") or item.get("TraderType") or "")
+            if ("臺股期貨" in contract or contract.strip() == "TX") and "外資" in trader:
+                latest_item = item
+
+        if latest_item:
+            raw_net = latest_item.get("NetOpenInterest") or latest_item.get("OpenInterestNet")
+            net_oi = int(float(str(raw_net).replace(",", "").strip()))
+            d_raw = str(latest_item.get("Date", "")).replace("/", "").replace("-", "")
+            d_fmt = f"{d_raw[4:6]}/{d_raw[6:8]}" if len(d_raw) == 8 else d_raw
+            return _format_oi_result(net_oi, d_fmt)
+        raise ValueError("Foreign TXF OI not found in OpenAPI")
+    except Exception as e:
+        print(f"[WARN] TAIFEX OpenAPI OI failed, fallback to CSV: {e}")
+
     end_d = now_tw.date()
     start_d = end_d - datetime.timedelta(days=7)
     payload = {
@@ -201,56 +295,35 @@ def fetch_taifex_foreign_oi():
         "queryEndDate": end_d.strftime("%Y/%m/%d"),
         "commodityId": "TXF",
     }
-    for attempt in range(2):
-        try:
-            r = requests.post(
-                "https://www.taifex.com.tw/cht/3/futContractsDateDown",
-                data=payload,
-                headers=HTTP_HEADERS,
-                timeout=20,
-            )
-            r.raise_for_status()
-            text = r.content.decode("cp950", errors="ignore")
-            rows = list(csv.reader(io.StringIO(text)))
-            if len(rows) < 2:
-                raise ValueError("Empty TAIFEX OI CSV")
+    try:
+        r = requests.post(
+            "https://www.taifex.com.tw/cht/3/futContractsDateDown",
+            data=payload,
+            headers=HTTP_HEADERS,
+            timeout=20,
+        )
+        r.raise_for_status()
+        text = r.content.decode("cp950", errors="ignore")
+        rows = list(csv.reader(io.StringIO(text)))
+        if len(rows) < 2:
+            raise ValueError("Empty TAIFEX OI CSV")
 
-            header = rows[0]
-            net_idx = next((i for i, h in enumerate(header) if "多空未平倉口數淨額" in h), 13)
-            latest_row = None
-            for row in rows[1:]:
-                if len(row) > net_idx and "臺股期貨" in row[1] and "外資" in row[2]:
-                    latest_row = row
+        header = rows[0]
+        net_idx = next((i for i, h in enumerate(header) if "多空未平倉口數淨額" in h), 13)
+        latest_row = None
+        for row in rows[1:]:
+            if len(row) > net_idx and "臺股期貨" in row[1] and "外資" in row[2]:
+                latest_row = row
 
-            if not latest_row:
-                raise ValueError("Foreign TXF OI row not found")
+        if not latest_row:
+            raise ValueError("Foreign TXF OI row not found")
 
-            net_oi = int(float(latest_row[net_idx].replace(",", "").strip()))
-            date_parts = latest_row[0].split("/")
-            d_fmt = f"{int(date_parts[1]):02d}/{int(date_parts[2]):02d}" if len(date_parts) == 3 else latest_row[0]
-            status = "淨多單" if net_oi > 0 else ("淨空單" if net_oi < 0 else "中性")
-            is_alert = net_oi <= -40000
-
-            if net_oi <= -100000:
-                note = f"資料日 {d_fmt} ・ 突破十萬口警戒"
-            elif net_oi <= -40000:
-                note = f"資料日 {d_fmt} ・ 逾四萬口高空單警戒"
-            else:
-                note = f"資料日 {d_fmt} ・ 外資期貨{status}"
-
-            return {
-                "title": f"外資台指期{status}",
-                "value": f"{abs(net_oi):,}",
-                "unit": "口",
-                "badge": "警戒" if is_alert else status,
-                "is_alert": is_alert,
-                "note": note,
-                "raw_net": net_oi,
-            }
-        except Exception as e:
-            print(f"[WARN] TAIFEX OI attempt {attempt + 1} failed: {e}")
-            if attempt == 0:
-                time.sleep(3)
+        net_oi = int(float(latest_row[net_idx].replace(",", "").strip()))
+        date_parts = latest_row[0].split("/")
+        d_fmt = f"{int(date_parts[1]):02d}/{int(date_parts[2]):02d}" if len(date_parts) == 3 else latest_row[0]
+        return _format_oi_result(net_oi, d_fmt)
+    except Exception as e:
+        print(f"[WARN] TAIFEX CSV OI fallback failed: {e}")
 
     return {
         "title": "外資台指期未平倉",
@@ -264,58 +337,100 @@ def fetch_taifex_foreign_oi():
 
 
 def fetch_taifex_night():
-    """期交所台指期盤後（夜盤）最新報價"""
+    """期交所台指期盤後（夜盤）最新報價；週一上午顯示週六 05:00 收盤基準並明確加註"""
+    is_monday_pre = (now_tw.weekday() == 0 and now_tw.hour < 15)
+    badge_prefix = "週六收 " if is_monday_pre else ""
+
+    # 1. 優先：期交所即時報價 API（僅限非週一上午，避免抓到空值）
+    if not is_monday_pre:
+        try:
+            payload = {
+                "MarketType": "1",
+                "SymbolType": "F",
+                "KindID": "1",
+                "CID": "TXF",
+                "ExpireMonth": "",
+                "RowSize": "全部",
+                "PageNo": "",
+                "SortColumn": "",
+                "AscDesc": "A",
+            }
+            r = requests.post(
+                "https://mis.taifex.com.tw/futures/api/getQuoteList",
+                json=payload,
+                headers={**HTTP_HEADERS, "Content-Type": "application/json"},
+                timeout=15,
+            )
+            r.raise_for_status()
+            qlist = r.json().get("RtData", {}).get("QuoteList", [])
+            target = None
+            for q in qlist:
+                cname = str(q.get("DispCName", ""))
+                last_p = str(q.get("CLastPrice", "")).strip()
+                if "臺股期貨" in cname and "/" not in cname and "現貨" not in cname and last_p not in ("", "-"):
+                    target = q
+                    break
+
+            if target:
+                last_val = float(target["CLastPrice"])
+                diff_val = float(target["CDiff"])
+                pct_val = float(target["CDiffRate"])
+                trend = "up" if diff_val > 0 else ("down" if diff_val < 0 else "flat")
+                return {
+                    "value": f"{last_val:,.0f}",
+                    "unit": "點",
+                    "badge": f"{badge_prefix}{diff_val:+,.0f}點 ({pct_val:+.2f}%)",
+                    "trend": trend,
+                    "is_extreme": abs(pct_val) >= 2.0,
+                }
+            raise ValueError("No active night TXF quote in MIS")
+        except Exception as e:
+            print(f"[WARN] TAIFEX MIS night failed, fallback to OpenAPI: {e}")
+
+    # 2. 期交所官方 OpenAPI 每日行情（自動抓取最近一個交易日之 TX 近月盤後收盤價）
     try:
-        payload = {
-            "MarketType": "1",
-            "SymbolType": "F",
-            "KindID": "1",
-            "CID": "TXF",
-            "ExpireMonth": "",
-            "RowSize": "全部",
-            "PageNo": "",
-            "SortColumn": "",
-            "AscDesc": "A",
-        }
-        r = requests.post(
-            "https://mis.taifex.com.tw/futures/api/getQuoteList",
-            json=payload,
-            headers={**HTTP_HEADERS, "Content-Type": "application/json"},
-            timeout=15,
+        r = requests.get(
+            "https://openapi.taifex.com.tw/v1/DailyMarketReportFut",
+            headers=HTTP_HEADERS,
+            timeout=20,
         )
         r.raise_for_status()
-        qlist = r.json().get("RtData", {}).get("QuoteList", [])
-        target = None
-        for q in qlist:
-            cname = str(q.get("DispCName", ""))
-            last_p = str(q.get("CLastPrice", "")).strip()
-            if "臺股期貨" in cname and "/" not in cname and "現貨" not in cname and last_p not in ("", "-"):
-                target = q
-                break
-
-        if not target:
-            raise ValueError("No active night TXF quote")
-
-        last_val = float(target["CLastPrice"])
-        diff_val = float(target["CDiff"])
-        pct_val = float(target["CDiffRate"])
-        trend = "up" if diff_val > 0 else ("down" if diff_val < 0 else "flat")
-        return {
-            "value": f"{last_val:,.0f}",
-            "unit": "點",
-            "badge": f"{diff_val:+,.0f}點 ({pct_val:+.2f}%)",
-            "trend": trend,
-            "is_extreme": abs(pct_val) >= 2.0,
-        }
+        data = r.json()
+        for row in data:
+            contract = str(row.get("Contract", "")).strip()
+            month = str(row.get("ContractMonth(Week)", "")).strip()
+            session = str(row.get("TradingSession", "")).strip()
+            close_p = str(row.get("Close", "")).strip()
+            if (
+                contract == "TX"
+                and "/" not in month
+                and ("盤後" in session or "After" in session)
+                and close_p not in ("", "-")
+            ):
+                last_val = float(close_p.replace(",", ""))
+                diff_str = str(row.get("Change", "0")).replace(",", "").strip()
+                pct_str = str(row.get("Change%", "0")).replace("%", "").replace(",", "").strip()
+                diff_val = float(diff_str) if diff_str not in ("", "-") else 0.0
+                pct_val = float(pct_str) if pct_str not in ("", "-") else 0.0
+                trend = "up" if diff_val > 0 else ("down" if diff_val < 0 else "flat")
+                return {
+                    "value": f"{last_val:,.0f}",
+                    "unit": "點",
+                    "badge": f"{badge_prefix}{diff_val:+,.0f}點 ({pct_val:+.2f}%)",
+                    "trend": trend,
+                    "is_extreme": abs(pct_val) >= 2.0,
+                }
+        raise ValueError("No TX after-hours row found in OpenAPI")
     except Exception as e:
-        print(f"[WARN] TAIFEX night failed: {e}")
-        return {
-            "value": "休市／待開盤",
-            "unit": "",
-            "badge": "暫無夜盤報價",
-            "trend": "flat",
-            "is_extreme": False,
-        }
+        print(f"[WARN] TAIFEX OpenAPI night fallback failed: {e}")
+
+    return {
+        "value": "休市／待開盤",
+        "unit": "",
+        "badge": "暫無夜盤報價",
+        "trend": "flat",
+        "is_extreme": False,
+    }
 
 
 def fetch_all_market_data():
@@ -336,7 +451,7 @@ def fetch_all_market_data():
             fetch_quote("^VIX", "VIX 恐慌指數", is_us=False),
         ],
         "tw_night": fetch_taifex_night(),
-        "tw_index": fetch_quote("^TWII", "台灣加權指數", is_us=False, show_pts=True, lock_prev_close_intraday=True),
+        "tw_index": fetch_twse_index(),
         "nikkei": fetch_quote("^N225", "日經 225", is_us=False, show_pts=False),
         "tw_spot": fetch_twse_spot(),
         "tw_oi": fetch_taifex_foreign_oi(),
@@ -508,6 +623,14 @@ def build_prompt(market, news, structured_cal, tw_previews):
 
     preview_lines = "\n".join(f"- {p}" for p in tw_previews) or "無"
 
+    monday_rule = ""
+    if is_monday:
+        monday_rule = (
+            "\n7. 【週一專屬：48 小時定價落差檢核】今日為週一，美股收盤與台指期夜盤皆為「上週五（週六 05:00 收盤）」的前交易日基準，"
+            "尚未計入週末（週六、日）新發事件。嚴禁將週五行情稱為「昨夜／隔夜」；"
+            "請務必在盤前焦點或盲點分析中，對照週末新發生的總經／政治變數與週五定價之間是否存在落差或背離。"
+        )
+
     return f"""
 你是一位客觀中立的資深財經主編。今天是台灣時間 {today_str}（週{weekday_str}）。
 以下所有行情數字、台股籌碼、行事曆與新聞清單均由程式即時抓取，請「嚴格只依據提供資料」產出深度濃縮晨報：
@@ -517,8 +640,8 @@ def build_prompt(market, news, structured_cal, tw_previews):
 2. 嚴禁使用任何 Emoji 或表情符號。
 3. 語氣純陳述事實，不做買賣建議、不做多空預測，禁用「史詩級」「崩盤」「暴漲暴跌」等煽動字眼。
 4. 全球關鍵 3 大事（top_news）：請將相關多則新聞「整合成 3 個完整主題」，每則配一個 2-5 字英文大寫分類碼（如 US / TW / AI / SEMI / MACRO）。**嚴禁將「美股四大指數漲跌收盤總結」當成一則新聞**（指數已在上方呈現），3 則事件必須聚焦背後的實質驅動原因（如通膨 PCE/CPI、GDP、關稅政策、央行利率、科技巨頭或產業鏈動態）。
-5. 未來 7 天行事曆（calendar_events）：整合下方自動抓取的總經行事曆，並從【台灣焦點預告新聞】中擷取「未來 7 天內且有明確日期」的台灣重大事件（選舉、央行、重要法說會等），統一翻成繁體中文，按時間順序最多列 4 項。**務必去重：若同一天出現意義重疊的休市或假期（例如「美國感恩節」與「美國銀行假期」），請合併為一筆，勿重複列出**。若事件在今天（{today_md}），is_today 設為 true。
-6. 盲點與反面視角（blindspots）：固定產出「2 則」結構化深度觀察（每則含短標題與 1-2 句說明），結合美股分化、殖利率、VIX 與台股法人／期貨籌碼的背離訊號，並嚴格核對各數據的資料日期，勿混淆不同交易日。
+5. 未來 7 天行事曆（calendar_events）：整合下方自動抓取的總經行事曆，並從【台灣焦點預告新聞】中擷取「未來 7 天內且有明確日期」的台灣重大事件（選舉、央行、重要法說會等），統一翻成繁體中文，按時間順序最多列 4 項。**務必去重與合併：若同一天出現意義重疊的休市／假期，或同一時間點發布多項關聯總經數據（例如同時公布非農就業、失業率、平均時薪），請合併成一筆精簡項目（如「美國非農就業報告（含失業率與時薪）」），以清出空間顯示其他日期的關鍵事件**。若事件在今天（{today_md}），is_today 設為 true。
+6. 盲點與反面視角（blindspots）：固定產出「2 則」結構化深度觀察（每則含短標題與 1-2 句說明），結合美股分化、殖利率、VIX 與台股法人／期貨籌碼的背離訊號，並嚴格核對各數據的資料日期，勿混淆不同交易日。{monday_rule}
 
 【行情與籌碼數據】
 {json.dumps(market, ensure_ascii=False)}
@@ -535,7 +658,7 @@ def build_prompt(market, news, structured_cal, tw_previews):
 請只輸出一段合法 JSON（不要加 markdown 標記以外的多餘說明）：
 {{
   "regime_tag": "4-6字客觀現象標籤",
-  "premarket_focus": "盤前焦點一句話總結昨夜盤勢主軸與台股觀察重點（50字內）",
+  "premarket_focus": "盤前焦點一句話總結盤勢主軸與台股觀察重點（50字內）",
   "top_news": [
     {{
       "tag": "US 或 TW 或 AI 或 SEMI 或 MACRO",
@@ -645,7 +768,7 @@ def render_and_screenshot(payload):
     meta = {
         "date": now_tw.strftime("%Y-%m-%d"),
         "timestamp": int(now_tw.timestamp()),
-        "mode": payload.get("mode", "精簡版"),
+        "mode": payload.get("mode_label", "精簡版"),
         "ai_fallback": payload.get("ai_fallback", False),
     }
     (docs_dir / "meta.json").write_text(json.dumps(meta, ensure_ascii=False), encoding="utf-8")
@@ -658,13 +781,25 @@ if __name__ == "__main__":
     tw_previews = fetch_tw_event_previews()
     ai_data, is_fallback = generate_ai_summary(market_data, rss_news, structured_cal, tw_previews)
 
-    big_move = any(i.get("pct_num", 0) >= 2.0 for i in market_data["us_indices"])
-    mode_label = "重大事件日・深度版" if (now_tw.weekday() == 5 or big_move) else "常態盤前・精簡版"
-    is_deep = (now_tw.weekday() == 5 or big_move)
+    big_move = (
+        any(i.get("pct_num", 0) >= 2.0 for i in market_data["us_indices"])
+        or market_data["tw_index"].get("pct_num", 0) >= 2.0
+    )
+    if big_move:
+        mode_label = "重大事件日・深度版"
+    elif is_monday:
+        mode_label = "週一盤前・前交易日基準"
+    else:
+        mode_label = "常態盤前・精簡版"
 
     us_dates = sorted({i["date"] for i in market_data["us_indices"] if i["date"] != "--"})
+    us_date_str = us_dates[-1] if us_dates else "--"
     tw_date = market_data["tw_index"]["date"]
-    data_basis = f"美股 {us_dates[-1] if us_dates else '--'} 收盤 ＆ 台股 {tw_date} 盤後／夜盤"
+
+    if is_monday:
+        data_basis = f"前交易日基準：美股 {us_date_str} 收盤 ＆ 台股 {tw_date} 盤後／週六 05:00 夜盤"
+    else:
+        data_basis = f"美股 {us_date_str} 收盤 ＆ 台股 {tw_date} 盤後／夜盤"
 
     cal_events = ai_data.get("calendar_events") or [
         {"time_label": c["time_label"], "title": c["title"], "is_today": c["is_today"]}
@@ -674,7 +809,7 @@ if __name__ == "__main__":
     payload = {
         "title_date": f"{today_str} ({weekday_str})",
         "mode_label": mode_label,
-        "is_deep": is_deep,
+        "is_deep": big_move,
         "data_basis": data_basis,
         "tw_date": tw_date,
         "regime_tag": ai_data.get("regime_tag", "盤前總覽"),
