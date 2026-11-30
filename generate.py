@@ -279,7 +279,6 @@ def fetch_taifex_foreign_oi():
                 latest_item = item
 
         if latest_item:
-            # 優先比對期交所標準口數欄位 NetOiVolume，並自動防呆搜尋（排除金額欄位）
             raw_net = (
                 latest_item.get("NetOiVolume")
                 or latest_item.get("NetOpenInterest")
@@ -402,7 +401,7 @@ def fetch_taifex_night():
         except Exception as e:
             print(f"[WARN] TAIFEX MIS night failed, fallback to OpenAPI: {e}")
 
-    # 2. 期交所官方 OpenAPI 每日行情（自動抓取最近一個交易日之 TX 近月盤後收盤價）
+    # 2. 期交所官方 OpenAPI 每日行情（抓取最新交易日之 TX 近月盤後收盤價，欄位為 Last 與 %）
     try:
         r = requests.get(
             "https://openapi.taifex.com.tw/v1/DailyMarketReportFut",
@@ -411,38 +410,42 @@ def fetch_taifex_night():
         )
         r.raise_for_status()
         data = r.json()
-        tx_sessions = set()
-        sample_keys = []
+        valid_rows = []
         for row in data:
             contract = str(row.get("Contract", "")).strip()
             month = str(row.get("ContractMonth(Week)", "")).strip()
             session = str(row.get("TradingSession", "")).strip()
-            close_p = str(row.get("Close", "")).strip()
-            if contract == "TX":
-                tx_sessions.add(session)
-                if not sample_keys:
-                    sample_keys = list(row.keys())
-            session_l = session.lower()
+            last_p = str(row.get("Last", "")).strip()
             if (
                 contract == "TX"
                 and "/" not in month
-                and ("盤後" in session or "after" in session_l or "ah" in session_l or "night" in session_l)
-                and close_p not in ("", "-")
+                and ("盤後" in session or "after" in session.lower())
+                and last_p not in ("", "-")
             ):
-                last_val = float(close_p.replace(",", ""))
-                diff_str = str(row.get("Change", "0")).replace(",", "").strip()
-                pct_str = str(row.get("Change%", "0")).replace("%", "").replace(",", "").strip()
-                diff_val = float(diff_str) if diff_str not in ("", "-") else 0.0
-                pct_val = float(pct_str) if pct_str not in ("", "-") else 0.0
-                trend = "up" if diff_val > 0 else ("down" if diff_val < 0 else "flat")
-                return {
-                    "value": f"{last_val:,.0f}",
-                    "unit": "點",
-                    "badge": f"{badge_prefix}{diff_val:+,.0f}點 ({pct_val:+.2f}%)",
-                    "trend": trend,
-                    "is_extreme": abs(pct_val) >= 2.0,
-                }
-        raise ValueError(f"No TX after-hours row found. TX sessions={tx_sessions}, keys={sample_keys}")
+                valid_rows.append(row)
+
+        if valid_rows:
+            valid_rows.sort(
+                key=lambda x: (
+                    -int(re.sub(r"\D", "", str(x.get("Date", "0"))) or 0),
+                    str(x.get("ContractMonth(Week)", "")),
+                )
+            )
+            target_row = valid_rows[0]
+            last_val = float(str(target_row["Last"]).replace(",", "").strip())
+            diff_str = str(target_row.get("Change", "0")).replace(",", "").strip()
+            pct_str = str(target_row.get("%", "0")).replace("%", "").replace(",", "").strip()
+            diff_val = float(diff_str) if diff_str not in ("", "-") else 0.0
+            pct_val = float(pct_str) if pct_str not in ("", "-") else 0.0
+            trend = "up" if diff_val > 0 else ("down" if diff_val < 0 else "flat")
+            return {
+                "value": f"{last_val:,.0f}",
+                "unit": "點",
+                "badge": f"{badge_prefix}{diff_val:+,.0f}點 ({pct_val:+.2f}%)",
+                "trend": trend,
+                "is_extreme": abs(pct_val) >= 2.0,
+            }
+        raise ValueError("No TX after-hours row with valid Last price found in OpenAPI")
     except Exception as e:
         print(f"[WARN] TAIFEX OpenAPI night fallback failed: {e}")
 
