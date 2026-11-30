@@ -279,7 +279,22 @@ def fetch_taifex_foreign_oi():
                 latest_item = item
 
         if latest_item:
-            raw_net = latest_item.get("NetOpenInterest") or latest_item.get("OpenInterestNet")
+            # 優先比對期交所標準口數欄位 NetOiVolume，並自動防呆搜尋（排除金額欄位）
+            raw_net = (
+                latest_item.get("NetOiVolume")
+                or latest_item.get("NetOpenInterest")
+                or latest_item.get("OpenInterestNet")
+            )
+            if raw_net is None:
+                for k, v in latest_item.items():
+                    kl = k.lower()
+                    if "net" in kl and ("oi" in kl or "open" in kl) and "val" not in kl and "amt" not in kl and "amount" not in kl:
+                        raw_net = v
+                        break
+
+            if raw_net is None or str(raw_net).strip() in ("", "-", "None"):
+                raise ValueError(f"Net OI key not found. Available keys: {list(latest_item.keys())}")
+
             net_oi = int(float(str(raw_net).replace(",", "").strip()))
             d_raw = str(latest_item.get("Date", "")).replace("/", "").replace("-", "")
             d_fmt = f"{d_raw[4:6]}/{d_raw[6:8]}" if len(d_raw) == 8 else d_raw
@@ -331,7 +346,7 @@ def fetch_taifex_foreign_oi():
         "unit": "",
         "badge": "待更新",
         "is_alert": False,
-        "note": "期交所連線逾時",
+        "note": "期交所資料待更新",
         "raw_net": 0,
     }
 
@@ -396,15 +411,22 @@ def fetch_taifex_night():
         )
         r.raise_for_status()
         data = r.json()
+        tx_sessions = set()
+        sample_keys = []
         for row in data:
             contract = str(row.get("Contract", "")).strip()
             month = str(row.get("ContractMonth(Week)", "")).strip()
             session = str(row.get("TradingSession", "")).strip()
             close_p = str(row.get("Close", "")).strip()
+            if contract == "TX":
+                tx_sessions.add(session)
+                if not sample_keys:
+                    sample_keys = list(row.keys())
+            session_l = session.lower()
             if (
                 contract == "TX"
                 and "/" not in month
-                and ("盤後" in session or "After" in session)
+                and ("盤後" in session or "after" in session_l or "ah" in session_l or "night" in session_l)
                 and close_p not in ("", "-")
             ):
                 last_val = float(close_p.replace(",", ""))
@@ -420,7 +442,7 @@ def fetch_taifex_night():
                     "trend": trend,
                     "is_extreme": abs(pct_val) >= 2.0,
                 }
-        raise ValueError("No TX after-hours row found in OpenAPI")
+        raise ValueError(f"No TX after-hours row found. TX sessions={tx_sessions}, keys={sample_keys}")
     except Exception as e:
         print(f"[WARN] TAIFEX OpenAPI night fallback failed: {e}")
 
