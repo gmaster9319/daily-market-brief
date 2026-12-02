@@ -381,7 +381,7 @@ def fetch_taifex_night():
         with sync_playwright() as p:
             browser = p.chromium.launch()
             page = browser.new_page(user_agent=HTTP_HEADERS["User-Agent"])
-            page.goto("https://tw.stock.yahoo.com/future/WTXP%26", wait_until="domcontentloaded", timeout=20000)
+            page.goto("https://tw.stock.yahoo.com/quote/WTXP%26", wait_until="domcontentloaded", timeout=20000)
             page.wait_for_timeout(3000)
             title = page.title()
             body_text = page.inner_text("body")
