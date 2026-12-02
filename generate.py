@@ -32,6 +32,13 @@ MODELS = ["gemini-4-hydrogen", "gemini-3.8-flash", "gemini-3.5-flash-lite"]
 HTTP_HEADERS = {
     "User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/128.0.0.0 Safari/537.36"
 }
+CNYES_URL = "https://ws.api.cnyes.com/ws/api/v1/quote/quotes/TWF:TXF:FUTURES"
+CNYES_HEADERS = {
+    "User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/124.0 Safari/537.36",
+    "Referer": "https://www.cnyes.com/",
+    "Origin": "https://www.cnyes.com",
+    "Accept": "application/json",
+}
 
 RSS_FEEDS = [
     ("Google財經", "https://news.google.com/rss/search?q=%E5%8F%B0%E8%82%A1+OR+%E7%BE%8E%E8%82%A1+OR+%E8%B2%BB%E5%8D%8A+OR+%E8%81%AF%E6%BA%96%E6%9C%83+OR+PCE+OR+CPI&hl=zh-TW&gl=TW&ceid=TW:zh-Hant"),
@@ -62,6 +69,22 @@ def classify_move(pct):
     if pct < -0.05:
         return "小跌"
     return "平盤"
+
+
+def _num(x):
+    try:
+        return float(str(x).replace(",", ""))
+    except (TypeError, ValueError):
+        return None
+
+
+def _latest_night_close_target(now):
+    t = now.replace(hour=5, minute=0, second=0, microsecond=0)
+    if now < t:
+        t -= datetime.timedelta(days=1)
+    while t.weekday() not in (1, 2, 3, 4, 5):  # 夜盤只在週二~週六 05:00 收盤
+        t -= datetime.timedelta(days=1)
+    return t
 
 
 def fetch_quote(symbol, name, is_us=True, is_yield=False, show_pts=False, lock_prev_close_intraday=False):
@@ -370,142 +393,90 @@ def fetch_taifex_foreign_oi(expected_md=None):
     }
 
 
-def fetch_taifex_night():
-    """優先使用 Playwright 讀取 Yahoo 奇摩台指近盤後公開頁面，失敗再退回期交所接口"""
-    is_monday_pre = (now_tw.weekday() == 0 and now_tw.hour < 15)
-    badge_prefix = "週六收 " if is_monday_pre else ""
-    expected_attr_date = now_tw.date()
+def _fetch_cnyes_night_raw(now=None, retries=3, strict=True):
+    """鉅亨網 Anue 公開報價 API + 三道防誤抓檢查（不通過則回傳 None）"""
+    now = (now or datetime.datetime.now(tz_tw)).astimezone(tz_tw)
 
-    # 1. 第一順位：Playwright 開啟 Yahoo 奇摩台指近盤後公開網頁 (WTXP&)
-    try:
-        with sync_playwright() as p:
-            browser = p.chromium.launch()
-            page = browser.new_page(user_agent=HTTP_HEADERS["User-Agent"])
-            page.goto("https://tw.stock.yahoo.com/quote/WTXP%26", wait_until="domcontentloaded", timeout=20000)
-            page.wait_for_timeout(3000)
-            title = page.title()
-            body_text = page.inner_text("body")
-            browser.close()
-
-        # 從頁面文字中抓取「台指近盤後」後方的 5 位數點位、漲跌點與漲跌幅
-        m = re.search(
-            r"WTXP&[\s\S]{0,120}?(\d{2},\d{3}(?:\.\d+)?)\s*([+\-▲▼]?\s*\d[\d,]*(?:\.\d+)?)\s*\(([+\-]?\d+(?:\.\d+)?)%\)",
-            body_text,
-        )
-        if not m:
-            # 備用格式：直接找 5 位數點位緊接漲跌與百分比
-            m = re.search(
-                r"(\d{2},\d{3}(?:\.\d+)?)\s+([+\-▲▼]?\s*\d[\d,]*(?:\.\d+)?)\s*\(([+\-]?\d+(?:\.\d+)?)%\)",
-                body_text[:2000],
-            )
-
-        if m:
-            last_val = float(m.group(1).replace(",", ""))
-            raw_diff = m.group(2).replace(",", "").replace(" ", "").replace("▲", "+").replace("▼", "-")
-            pct_val = float(m.group(3))
-            diff_val = float(raw_diff)
-            if pct_val < 0 and diff_val > 0:
-                diff_val = -diff_val
-            trend = "up" if diff_val > 0 else ("down" if diff_val < 0 else "flat")
-            print(f"[INFO] Playwright Yahoo WTXP& ok: {last_val} ({diff_val:+.0f}, {pct_val:+.2f}%)")
-            return {
-                "value": f"{last_val:,.0f}",
-                "unit": "點",
-                "badge": f"{badge_prefix}{diff_val:+,.0f}點 ({pct_val:+.2f}%)",
-                "trend": trend,
-                "is_extreme": abs(pct_val) >= 2.0,
-            }
-        snippet = re.sub(r"\s+", " ", body_text)[:240]
-        print(f"[WARN] Playwright Yahoo WTXP& regex no match. Title={title} | Snippet={snippet}")
-    except Exception as e:
-        print(f"[WARN] Playwright Yahoo WTXP& failed: {e}")
-
-    # 2. 第二順位：期交所即時報價 API
-    if not is_monday_pre:
+    data = None
+    for i in range(retries):
         try:
-            payload = {
-                "MarketType": "1",
-                "SymbolType": "F",
-                "KindID": "1",
-                "CID": "TXF",
-                "ExpireMonth": "",
-                "RowSize": "全部",
-                "PageNo": "",
-                "SortColumn": "",
-                "AscDesc": "A",
-            }
-            r = requests.post(
-                "https://mis.taifex.com.tw/futures/api/getQuoteList",
-                json=payload,
-                headers={**HTTP_HEADERS, "Content-Type": "application/json"},
-                timeout=15,
-            )
+            r = requests.get(CNYES_URL, headers=CNYES_HEADERS, timeout=15)
             r.raise_for_status()
-            qlist = r.json().get("RtData", {}).get("QuoteList", [])
-            for q in qlist:
-                cname = str(q.get("DispCName", ""))
-                last_p = str(q.get("CLastPrice", "")).strip()
-                if "臺股期貨" in cname and "/" not in cname and "現貨" not in cname and last_p not in ("", "-"):
-                    last_val = float(last_p)
-                    diff_val = float(q["CDiff"])
-                    pct_val = float(q["CDiffRate"])
-                    trend = "up" if diff_val > 0 else ("down" if diff_val < 0 else "flat")
-                    return {
-                        "value": f"{last_val:,.0f}",
-                        "unit": "點",
-                        "badge": f"{badge_prefix}{diff_val:+,.0f}點 ({pct_val:+.2f}%)",
-                        "trend": trend,
-                        "is_extreme": abs(pct_val) >= 2.0,
-                    }
+            items = r.json().get("data") or []
+            if items:
+                data = items[0]
+                break
+            print(f"[WARN] cnyes 回傳空 data（第 {i + 1} 次）")
         except Exception as e:
-            print(f"[WARN] TAIFEX MIS night failed: {e}")
+            print(f"[WARN] cnyes 請求失敗（第 {i + 1} 次）：{e}")
+    if not data:
+        return None
 
-    # 3. 第三順位：期交所盤後 CSV（嚴格比對歸屬交易日）
-    try:
-        q_date = expected_attr_date.strftime("%Y/%m/%d")
-        r = requests.post(
-            "https://www.taifex.com.tw/cht/3/futDailyMarketDown",
-            data={
-                "down_type": "1",
-                "commodity_id": "TX",
-                "queryDate": q_date,
-                "MarketCode": "1",
-            },
-            headers=HTTP_HEADERS,
-            timeout=15,
-        )
-        r.raise_for_status()
-        text = r.content.decode("cp950", errors="ignore")
-        rows = list(csv.reader(io.StringIO(text)))
-        if len(rows) >= 2:
-            valid_csv_rows = [
-                row for row in rows[1:]
-                if len(row) >= 9 and row[0].strip() == q_date and row[1].strip() == "TX" and "/" not in row[2]
-                and row[6].replace(",", "").strip() not in ("", "-")
-            ]
-            if valid_csv_rows:
-                valid_csv_rows.sort(key=lambda x: x[2].strip())
-                best = valid_csv_rows[0]
-                last_val = float(best[6].replace(",", "").strip())
-                diff_str = best[7].replace(",", "").replace("▲", "").replace("▼", "-").strip()
-                pct_str = best[8].replace("%", "").replace(",", "").replace("▲", "").replace("▼", "-").strip()
-                diff_val = float(diff_str) if diff_str not in ("", "-") else 0.0
-                pct_val = float(pct_str) if pct_str not in ("", "-") else 0.0
-                trend = "up" if diff_val > 0 else ("down" if diff_val < 0 else "flat")
-                return {
-                    "value": f"{last_val:,.0f}",
-                    "unit": "點",
-                    "badge": f"{badge_prefix}{diff_val:+,.0f}點 ({pct_val:+.2f}%)",
-                    "trend": trend,
-                    "is_extreme": abs(pct_val) >= 2.0,
-                }
-    except Exception as e:
-        print(f"[WARN] TAIFEX CSV night failed: {e}")
+    price, change, pct = _num(data.get("6")), _num(data.get("11")), _num(data.get("56"))
+    last_ts = _num(data.get("200007"))
+    if price is None or change is None or last_ts is None:
+        print("[WARN] cnyes 欄位缺漏")
+        return None
+    last_dt = datetime.datetime.fromtimestamp(last_ts, tz_tw)
 
+    # 1) 找夜盤時段（結束於 05:00）
+    night = None
+    for s in data.get("800003") or []:
+        try:
+            st, ed = (datetime.datetime.fromtimestamp(float(x), tz_tw) for x in s[:2])
+        except Exception:
+            continue
+        if ed.hour == 5 and ed.minute == 0:
+            night = (st, ed)
+            break
+    if night is None:
+        print("[WARN] cnyes 找不到夜盤時段 (800003)")
+        return None
+    night_start, night_end = night
+
+    # 2) 最後成交必須在夜盤時段內（排除日盤／重置）
+    if not (night_start <= last_dt <= night_end + datetime.timedelta(minutes=1)):
+        print(f"[WARN] cnyes 最後成交 {last_dt} 不在夜盤時段 {night_start}~{night_end}")
+        return None
+
+    # 3) 必須是最近一次夜盤（排除舊夜盤）
+    if now < night_end:
+        print("[WARN] cnyes 夜盤尚未收盤")
+        return None
+    target = _latest_night_close_target(now)
+    if night_end.date() != target.date():
+        if strict or (now - night_end).days > 4 or night_end > target:
+            print(f"[WARN] cnyes 夜盤收盤日 {night_end.date()} 與預期 {target.date()} 不符")
+            return None
+
+    if pct is None:
+        ref = price - change
+        pct = (change / ref * 100) if ref else 0.0
+
+    trend = "up" if change > 0 else ("down" if change < 0 else "flat")
+    sign = "+" if change > 0 else ""
+    badge = f"{sign}{change:,.0f}點 ({sign}{pct:.2f}%)"
+    if night_end.date() != now.date():  # 週一盤前 → 「週六收 」
+        badge = f"週{weekday_map[night_end.weekday()]}收 " + badge
+
+    print(f"[INFO] cnyes night quote ok: {price:,.0f} | {badge} (last_dt={last_dt})")
     return {
-        "value": "待更新",
+        "value": f"{price:,.0f}",
+        "unit": "點",
+        "badge": badge,
+        "trend": trend,
+        "is_extreme": abs(pct) >= 2.0,
+    }
+
+
+def fetch_taifex_night():
+    res = _fetch_cnyes_night_raw(now=now_tw, retries=3, strict=True)
+    if res is not None:
+        return res
+    return {
+        "value": "暫缺",
         "unit": "",
-        "badge": "夜盤資料待更新",
+        "badge": "夜盤資料暫缺",
         "trend": "flat",
         "is_extreme": False,
     }
