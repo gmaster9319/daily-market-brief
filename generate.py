@@ -267,10 +267,9 @@ def _format_oi_result(net_oi, d_fmt):
 
 
 def fetch_taifex_foreign_oi(expected_md=None):
-    """比對 OpenAPI 與 CSV 日期，取最新者；若 CSV 失敗則印出表頭與範例列協助除錯"""
+    """比對 OpenAPI 與 CSV 日期，取最新者"""
     candidates = []
 
-    # 1. 期交所官方 OpenAPI
     try:
         r = requests.get(
             "https://openapi.taifex.com.tw/v1/MarketDataOfMajorInstitutionalTradersDetailsOfFuturesContractsBytheDate",
@@ -312,7 +311,6 @@ def fetch_taifex_foreign_oi(expected_md=None):
     except Exception as e:
         print(f"[WARN] TAIFEX OpenAPI OI failed: {e}")
 
-    # 2. 期交所網頁 CSV（放寬 臺/台 與空白字元比對）
     end_d = now_tw.date()
     start_d = end_d - datetime.timedelta(days=7)
     payload = {
@@ -373,39 +371,54 @@ def fetch_taifex_foreign_oi(expected_md=None):
 
 
 def fetch_taifex_night():
-    """優先嘗試 Yahoo 奇摩台指近盤後(WTXP&)，嚴禁回退抓日盤；失敗再退回期交所接口"""
+    """優先使用 Playwright 讀取 Yahoo 奇摩台指近盤後公開頁面，失敗再退回期交所接口"""
     is_monday_pre = (now_tw.weekday() == 0 and now_tw.hour < 15)
     badge_prefix = "週六收 " if is_monday_pre else ""
     expected_attr_date = now_tw.date()
 
-    # 1. 第一順位：Yahoo 奇摩股市台指近盤後（僅限 WTXP&，不誤抓日盤 WTX&）
+    # 1. 第一順位：Playwright 開啟 Yahoo 奇摩台指近盤後公開網頁 (WTXP&)
     try:
-        url = "https://tw.stock.yahoo.com/_td-stock/api/resource/StockServices.quotes;symbols=WTXP%26"
-        r = requests.get(url, headers=HTTP_HEADERS, timeout=15)
-        r.raise_for_status()
-        data = r.json()
-        q = data[0] if isinstance(data, list) and data else (data if isinstance(data, dict) else None)
-        if q:
-            price_raw = q.get("price") or q.get("regularMarketPrice")
-            change_raw = q.get("change") or q.get("regularMarketChange")
-            pct_raw = q.get("changePercent") or q.get("regularMarketChangePercent")
-            if price_raw is not None:
-                last_val = float(str(price_raw).replace(",", ""))
-                diff_val = float(str(change_raw).replace(",", "")) if change_raw is not None else 0.0
-                pct_str = str(pct_raw).replace("%", "").replace(",", "") if pct_raw is not None else "0"
-                pct_val = float(pct_str)
-                trend = "up" if diff_val > 0 else ("down" if diff_val < 0 else "flat")
-                print(f"[INFO] Yahoo WTXP& night quote ok: {last_val} ({diff_val:+.0f}, {pct_val:+.2f}%)")
-                return {
-                    "value": f"{last_val:,.0f}",
-                    "unit": "點",
-                    "badge": f"{badge_prefix}{diff_val:+,.0f}點 ({pct_val:+.2f}%)",
-                    "trend": trend,
-                    "is_extreme": abs(pct_val) >= 2.0,
-                }
-        print(f"[WARN] Yahoo WTXP& returned no price. Keys={list(q.keys())[:10] if isinstance(q, dict) else type(data)}")
+        with sync_playwright() as p:
+            browser = p.chromium.launch()
+            page = browser.new_page(user_agent=HTTP_HEADERS["User-Agent"])
+            page.goto("https://tw.stock.yahoo.com/future/WTXP%26", wait_until="domcontentloaded", timeout=20000)
+            page.wait_for_timeout(3000)
+            title = page.title()
+            body_text = page.inner_text("body")
+            browser.close()
+
+        # 從頁面文字中抓取「台指近盤後」後方的 5 位數點位、漲跌點與漲跌幅
+        m = re.search(
+            r"WTXP&[\s\S]{0,120}?(\d{2},\d{3}(?:\.\d+)?)\s*([+\-▲▼]?\s*\d[\d,]*(?:\.\d+)?)\s*\(([+\-]?\d+(?:\.\d+)?)%\)",
+            body_text,
+        )
+        if not m:
+            # 備用格式：直接找 5 位數點位緊接漲跌與百分比
+            m = re.search(
+                r"(\d{2},\d{3}(?:\.\d+)?)\s+([+\-▲▼]?\s*\d[\d,]*(?:\.\d+)?)\s*\(([+\-]?\d+(?:\.\d+)?)%\)",
+                body_text[:2000],
+            )
+
+        if m:
+            last_val = float(m.group(1).replace(",", ""))
+            raw_diff = m.group(2).replace(",", "").replace(" ", "").replace("▲", "+").replace("▼", "-")
+            pct_val = float(m.group(3))
+            diff_val = float(raw_diff)
+            if pct_val < 0 and diff_val > 0:
+                diff_val = -diff_val
+            trend = "up" if diff_val > 0 else ("down" if diff_val < 0 else "flat")
+            print(f"[INFO] Playwright Yahoo WTXP& ok: {last_val} ({diff_val:+.0f}, {pct_val:+.2f}%)")
+            return {
+                "value": f"{last_val:,.0f}",
+                "unit": "點",
+                "badge": f"{badge_prefix}{diff_val:+,.0f}點 ({pct_val:+.2f}%)",
+                "trend": trend,
+                "is_extreme": abs(pct_val) >= 2.0,
+            }
+        snippet = re.sub(r"\s+", " ", body_text)[:240]
+        print(f"[WARN] Playwright Yahoo WTXP& regex no match. Title={title} | Snippet={snippet}")
     except Exception as e:
-        print(f"[WARN] Yahoo TW futures (WTXP&) failed: {e}")
+        print(f"[WARN] Playwright Yahoo WTXP& failed: {e}")
 
     # 2. 第二順位：期交所即時報價 API
     if not is_monday_pre:
