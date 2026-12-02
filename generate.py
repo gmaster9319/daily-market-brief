@@ -1,5 +1,6 @@
 import io
 import re
+import sys
 import csv
 import html
 import json
@@ -13,6 +14,9 @@ import feedparser
 from google import genai
 from google.genai import types
 from playwright.sync_api import sync_playwright
+
+# 讓 GitHub Actions 即時印出 Log，不緩衝到最後
+sys.stdout.reconfigure(line_buffering=True)
 
 # 台灣時間 (UTC+8)
 tz_tw = datetime.timezone(datetime.timedelta(hours=8))
@@ -176,65 +180,69 @@ def fetch_twse_index():
 
 
 def fetch_twse_spot():
-    """證交所三大法人現貨買賣超，拆出外資、投信、自營商（單位：億元）"""
-    try:
-        r = requests.get(
-            "https://www.twse.com.tw/rwd/zh/fund/BFI82U?response=json",
-            headers=HTTP_HEADERS,
-            timeout=15,
-        )
-        r.raise_for_status()
-        j = r.json()
-        if j.get("stat") != "OK" or not j.get("data"):
-            raise ValueError(f"TWSE stat={j.get('stat')}")
+    """證交所三大法人現貨買賣超，遇跨月初或暫時空值自動帶 type=day&dayDate 往回推最多 5 天重試"""
+    candidate_urls = ["https://www.twse.com.tw/rwd/zh/fund/BFI82U?response=json"]
+    for offset in range(1, 6):
+        d = (now_tw - datetime.timedelta(days=offset)).strftime("%Y%m%d")
+        candidate_urls.append(f"https://www.twse.com.tw/rwd/zh/fund/BFI82U?response=json&type=day&dayDate={d}")
 
-        d_raw = str(j.get("date", ""))
-        d_fmt = f"{d_raw[4:6]}/{d_raw[6:8]}" if len(d_raw) == 8 else ""
+    for url in candidate_urls:
+        try:
+            r = requests.get(url, headers=HTTP_HEADERS, timeout=15)
+            r.raise_for_status()
+            j = r.json()
+            if j.get("stat") != "OK" or not j.get("data"):
+                continue
 
-        foreign_net = 0.0
-        trust_net = 0.0
-        dealer_net = 0.0
-        total_net = None
+            d_raw = str(j.get("date", ""))
+            d_fmt = f"{d_raw[4:6]}/{d_raw[6:8]}" if len(d_raw) == 8 else ""
 
-        for row in j["data"]:
-            name = str(row[0])
-            diff = float(str(row[3]).replace(",", "")) / 1e8
-            if "外資及陸資" in name and "不含" in name:
-                foreign_net = diff
-            elif "投信" in name:
-                trust_net = diff
-            elif "自營商" in name and "外資" not in name:
-                dealer_net += diff
-            elif "合計" in name:
-                total_net = diff
+            foreign_net = 0.0
+            trust_net = 0.0
+            dealer_net = 0.0
+            total_net = None
 
-        if total_net is None:
-            total_net = foreign_net + trust_net + dealer_net
+            for row in j["data"]:
+                name = str(row[0])
+                diff = float(str(row[3]).replace(",", "")) / 1e8
+                if "外資及陸資" in name and "不含" in name:
+                    foreign_net = diff
+                elif "投信" in name:
+                    trust_net = diff
+                elif "自營商" in name and "外資" not in name:
+                    dealer_net += diff
+                elif "合計" in name:
+                    total_net = diff
 
-        def make_pill(label, val):
-            t = "up" if val > 0.01 else ("down" if val < -0.01 else "flat")
-            return {"label": label, "value": f"{val:+.1f}億", "trend": t}
+            if total_net is None:
+                total_net = foreign_net + trust_net + dealer_net
 
-        total_trend = "up" if total_net > 0 else ("down" if total_net < 0 else "flat")
-        action = "買超" if total_net >= 0 else "賣超"
-        return {
-            "headline": f"合計{action} {abs(total_net):,.1f} 億",
-            "trend": total_trend,
-            "date": d_fmt,
-            "breakdown": [
-                make_pill("外資", foreign_net),
-                make_pill("投信", trust_net),
-                make_pill("自營商", dealer_net),
-            ],
-        }
-    except Exception as e:
-        print(f"[WARN] TWSE spot failed: {e}")
-        return {
-            "headline": "暫無資料",
-            "trend": "flat",
-            "date": "--",
-            "breakdown": [],
-        }
+            def make_pill(label, val):
+                t = "up" if val > 0.01 else ("down" if val < -0.01 else "flat")
+                return {"label": label, "value": f"{val:+.1f}億", "trend": t}
+
+            total_trend = "up" if total_net > 0 else ("down" if total_net < 0 else "flat")
+            action = "買超" if total_net >= 0 else "賣超"
+            return {
+                "headline": f"合計{action} {abs(total_net):,.1f} 億",
+                "trend": total_trend,
+                "date": d_fmt,
+                "breakdown": [
+                    make_pill("外資", foreign_net),
+                    make_pill("投信", trust_net),
+                    make_pill("自營商", dealer_net),
+                ],
+            }
+        except Exception as e:
+            print(f"[WARN] TWSE spot attempt failed ({url}): {e}")
+            time.sleep(1)
+
+    return {
+        "headline": "暫無資料",
+        "trend": "flat",
+        "date": "--",
+        "breakdown": [],
+    }
 
 
 def _format_oi_result(net_oi, d_fmt):
@@ -258,8 +266,11 @@ def _format_oi_result(net_oi, d_fmt):
     }
 
 
-def fetch_taifex_foreign_oi():
-    """優先使用期交所官方 OpenAPI 抓外資台指期未平倉，失敗再退回 CSV"""
+def fetch_taifex_foreign_oi(expected_md=None):
+    """比對 OpenAPI 與 CSV 日期，取最新者；若 CSV 失敗則印出表頭與範例列協助除錯"""
+    candidates = []
+
+    # 1. 期交所官方 OpenAPI
     try:
         r = requests.get(
             "https://openapi.taifex.com.tw/v1/MarketDataOfMajorInstitutionalTradersDetailsOfFuturesContractsBytheDate",
@@ -268,14 +279,17 @@ def fetch_taifex_foreign_oi():
         )
         r.raise_for_status()
         data = r.json()
-        latest_item = None
+        matched = []
         for item in data:
             contract = str(item.get("ContractCode") or item.get("Contract") or "")
             trader = str(item.get("Item") or item.get("TraderType") or "")
-            if ("臺股期貨" in contract or contract.strip() == "TX") and "外資" in trader:
-                latest_item = item
+            if ("臺股期貨" in contract or "台股期貨" in contract or contract.strip() == "TX") and "外資" in trader:
+                d_clean = re.sub(r"\D", "", str(item.get("Date", "")))
+                matched.append((d_clean, item))
 
-        if latest_item:
+        if matched:
+            matched.sort(key=lambda x: x[0])
+            d_clean, latest_item = matched[-1]
             raw_net = (
                 latest_item.get("NetOiVolume")
                 or latest_item.get("NetOpenInterest")
@@ -288,17 +302,17 @@ def fetch_taifex_foreign_oi():
                         raw_net = v
                         break
 
-            if raw_net is None or str(raw_net).strip() in ("", "-", "None"):
-                raise ValueError(f"Net OI key not found. Available keys: {list(latest_item.keys())}")
-
-            net_oi = int(float(str(raw_net).replace(",", "").strip()))
-            d_raw = str(latest_item.get("Date", "")).replace("/", "").replace("-", "")
-            d_fmt = f"{d_raw[4:6]}/{d_raw[6:8]}" if len(d_raw) == 8 else d_raw
-            return _format_oi_result(net_oi, d_fmt)
-        raise ValueError("Foreign TXF OI not found in OpenAPI")
+            if raw_net is not None and str(raw_net).strip() not in ("", "-", "None"):
+                net_oi = int(float(str(raw_net).replace(",", "").strip()))
+                d_fmt = f"{d_clean[4:6]}/{d_clean[6:8]}" if len(d_clean) == 8 else d_clean
+                candidates.append((d_clean, net_oi, d_fmt))
+                if expected_md and d_fmt == expected_md:
+                    return _format_oi_result(net_oi, d_fmt)
+                print(f"[INFO] TAIFEX OpenAPI OI date ({d_fmt}) != expected ({expected_md}), checking CSV...")
     except Exception as e:
-        print(f"[WARN] TAIFEX OpenAPI OI failed, fallback to CSV: {e}")
+        print(f"[WARN] TAIFEX OpenAPI OI failed: {e}")
 
+    # 2. 期交所網頁 CSV（放寬 臺/台 與空白字元比對）
     end_d = now_tw.date()
     start_d = end_d - datetime.timedelta(days=7)
     payload = {
@@ -315,26 +329,37 @@ def fetch_taifex_foreign_oi():
         )
         r.raise_for_status()
         text = r.content.decode("cp950", errors="ignore")
-        rows = list(csv.reader(io.StringIO(text)))
-        if len(rows) < 2:
-            raise ValueError("Empty TAIFEX OI CSV")
-
-        header = rows[0]
-        net_idx = next((i for i, h in enumerate(header) if "多空未平倉口數淨額" in h), 13)
-        latest_row = None
-        for row in rows[1:]:
-            if len(row) > net_idx and "臺股期貨" in row[1] and "外資" in row[2]:
-                latest_row = row
-
-        if not latest_row:
-            raise ValueError("Foreign TXF OI row not found")
-
-        net_oi = int(float(latest_row[net_idx].replace(",", "").strip()))
-        date_parts = latest_row[0].split("/")
-        d_fmt = f"{int(date_parts[1]):02d}/{int(date_parts[2]):02d}" if len(date_parts) == 3 else latest_row[0]
-        return _format_oi_result(net_oi, d_fmt)
+        rows = [row for row in csv.reader(io.StringIO(text)) if row]
+        if len(rows) >= 2:
+            header = [h.strip() for h in rows[0]]
+            net_idx = next((i for i, h in enumerate(header) if "多空未平倉口數淨額" in h), 13)
+            csv_matched = []
+            for row in rows[1:]:
+                if len(row) > net_idx:
+                    c_name = row[1].strip()
+                    t_name = row[2].strip()
+                    if ("臺股期貨" in c_name or "台股期貨" in c_name or c_name == "TXF") and "外資" in t_name:
+                        parts = row[0].strip().split("/")
+                        if len(parts) == 3:
+                            d_clean = f"{int(parts[0]):04d}{int(parts[1]):02d}{int(parts[2]):02d}"
+                            d_fmt = f"{int(parts[1]):02d}/{int(parts[2]):02d}"
+                            net_oi = int(float(row[net_idx].replace(",", "").strip()))
+                            csv_matched.append((d_clean, net_oi, d_fmt))
+            if csv_matched:
+                csv_matched.sort(key=lambda x: x[0])
+                print(f"[INFO] TAIFEX CSV OI matched latest: {csv_matched[-1]}")
+                candidates.append(csv_matched[-1])
+            else:
+                print(f"[WARN] TAIFEX CSV OI no match. Header={header[:5]}, Sample={rows[1:3]}")
+        else:
+            print(f"[WARN] TAIFEX CSV OI empty/short response: {text[:120]}")
     except Exception as e:
         print(f"[WARN] TAIFEX CSV OI fallback failed: {e}")
+
+    if candidates:
+        candidates.sort(key=lambda x: x[0])
+        _, best_net, best_fmt = candidates[-1]
+        return _format_oi_result(best_net, best_fmt)
 
     return {
         "title": "外資台指期未平倉",
@@ -348,12 +373,41 @@ def fetch_taifex_foreign_oi():
 
 
 def fetch_taifex_night():
-    """期交所台指期盤後（夜盤）最新報價；嚴格比對歸屬交易日，絕不拿前一日舊夜盤冒充"""
+    """優先嘗試 Yahoo 奇摩台指近盤後(WTXP&)，嚴禁回退抓日盤；失敗再退回期交所接口"""
     is_monday_pre = (now_tw.weekday() == 0 and now_tw.hour < 15)
     badge_prefix = "週六收 " if is_monday_pre else ""
     expected_attr_date = now_tw.date()
 
-    # 1. 優先：期交所即時報價 API（週二至週六清晨 05:00-08:30 仍保有當晚最新收盤價）
+    # 1. 第一順位：Yahoo 奇摩股市台指近盤後（僅限 WTXP&，不誤抓日盤 WTX&）
+    try:
+        url = "https://tw.stock.yahoo.com/_td-stock/api/resource/StockServices.quotes;symbols=WTXP%26"
+        r = requests.get(url, headers=HTTP_HEADERS, timeout=15)
+        r.raise_for_status()
+        data = r.json()
+        q = data[0] if isinstance(data, list) and data else (data if isinstance(data, dict) else None)
+        if q:
+            price_raw = q.get("price") or q.get("regularMarketPrice")
+            change_raw = q.get("change") or q.get("regularMarketChange")
+            pct_raw = q.get("changePercent") or q.get("regularMarketChangePercent")
+            if price_raw is not None:
+                last_val = float(str(price_raw).replace(",", ""))
+                diff_val = float(str(change_raw).replace(",", "")) if change_raw is not None else 0.0
+                pct_str = str(pct_raw).replace("%", "").replace(",", "") if pct_raw is not None else "0"
+                pct_val = float(pct_str)
+                trend = "up" if diff_val > 0 else ("down" if diff_val < 0 else "flat")
+                print(f"[INFO] Yahoo WTXP& night quote ok: {last_val} ({diff_val:+.0f}, {pct_val:+.2f}%)")
+                return {
+                    "value": f"{last_val:,.0f}",
+                    "unit": "點",
+                    "badge": f"{badge_prefix}{diff_val:+,.0f}點 ({pct_val:+.2f}%)",
+                    "trend": trend,
+                    "is_extreme": abs(pct_val) >= 2.0,
+                }
+        print(f"[WARN] Yahoo WTXP& returned no price. Keys={list(q.keys())[:10] if isinstance(q, dict) else type(data)}")
+    except Exception as e:
+        print(f"[WARN] Yahoo TW futures (WTXP&) failed: {e}")
+
+    # 2. 第二順位：期交所即時報價 API
     if not is_monday_pre:
         try:
             payload = {
@@ -375,31 +429,25 @@ def fetch_taifex_night():
             )
             r.raise_for_status()
             qlist = r.json().get("RtData", {}).get("QuoteList", [])
-            target = None
             for q in qlist:
                 cname = str(q.get("DispCName", ""))
                 last_p = str(q.get("CLastPrice", "")).strip()
                 if "臺股期貨" in cname and "/" not in cname and "現貨" not in cname and last_p not in ("", "-"):
-                    target = q
-                    break
-
-            if target:
-                last_val = float(target["CLastPrice"])
-                diff_val = float(target["CDiff"])
-                pct_val = float(target["CDiffRate"])
-                trend = "up" if diff_val > 0 else ("down" if diff_val < 0 else "flat")
-                return {
-                    "value": f"{last_val:,.0f}",
-                    "unit": "點",
-                    "badge": f"{badge_prefix}{diff_val:+,.0f}點 ({pct_val:+.2f}%)",
-                    "trend": trend,
-                    "is_extreme": abs(pct_val) >= 2.0,
-                }
-            raise ValueError("No active night TXF quote in MIS")
+                    last_val = float(last_p)
+                    diff_val = float(q["CDiff"])
+                    pct_val = float(q["CDiffRate"])
+                    trend = "up" if diff_val > 0 else ("down" if diff_val < 0 else "flat")
+                    return {
+                        "value": f"{last_val:,.0f}",
+                        "unit": "點",
+                        "badge": f"{badge_prefix}{diff_val:+,.0f}點 ({pct_val:+.2f}%)",
+                        "trend": trend,
+                        "is_extreme": abs(pct_val) >= 2.0,
+                    }
         except Exception as e:
-            print(f"[WARN] TAIFEX MIS night failed, trying after-hours report: {e}")
+            print(f"[WARN] TAIFEX MIS night failed: {e}")
 
-    # 2. 期交所盤後專屬行情 CSV（依歸屬交易日查詢 MarketCode=1 盤後時段，週一早上即有週六 05:00 收盤）
+    # 3. 第三順位：期交所盤後 CSV（嚴格比對歸屬交易日）
     try:
         q_date = expected_attr_date.strftime("%Y/%m/%d")
         r = requests.post(
@@ -417,12 +465,11 @@ def fetch_taifex_night():
         text = r.content.decode("cp950", errors="ignore")
         rows = list(csv.reader(io.StringIO(text)))
         if len(rows) >= 2:
-            valid_csv_rows = []
-            for row in rows[1:]:
-                if len(row) >= 9 and row[0].strip() == q_date and row[1].strip() == "TX" and "/" not in row[2]:
-                    last_p = row[6].replace(",", "").strip()
-                    if last_p not in ("", "-"):
-                        valid_csv_rows.append(row)
+            valid_csv_rows = [
+                row for row in rows[1:]
+                if len(row) >= 9 and row[0].strip() == q_date and row[1].strip() == "TX" and "/" not in row[2]
+                and row[6].replace(",", "").strip() not in ("", "-")
+            ]
             if valid_csv_rows:
                 valid_csv_rows.sort(key=lambda x: x[2].strip())
                 best = valid_csv_rows[0]
@@ -439,55 +486,8 @@ def fetch_taifex_night():
                     "trend": trend,
                     "is_extreme": abs(pct_val) >= 2.0,
                 }
-        raise ValueError(f"No matching after-hours CSV row for {q_date}")
     except Exception as e:
-        print(f"[WARN] TAIFEX CSV night failed, trying OpenAPI with strict date check: {e}")
-
-    # 3. 備援：期交所 OpenAPI 每日行情（嚴格檢查 Date 必須等於 expected_attr_date，避免抓到前一日舊夜盤）
-    try:
-        r = requests.get(
-            "https://openapi.taifex.com.tw/v1/DailyMarketReportFut",
-            headers=HTTP_HEADERS,
-            timeout=20,
-        )
-        r.raise_for_status()
-        data = r.json()
-        expected_ymd = expected_attr_date.strftime("%Y%m%d")
-        valid_rows = []
-        for row in data:
-            d_clean = re.sub(r"\D", "", str(row.get("Date", "")))
-            contract = str(row.get("Contract", "")).strip()
-            month = str(row.get("ContractMonth(Week)", "")).strip()
-            session = str(row.get("TradingSession", "")).strip()
-            last_p = str(row.get("Last", "")).strip()
-            if (
-                d_clean == expected_ymd
-                and contract == "TX"
-                and "/" not in month
-                and ("盤後" in session or "after" in session.lower())
-                and last_p not in ("", "-")
-            ):
-                valid_rows.append(row)
-
-        if valid_rows:
-            valid_rows.sort(key=lambda x: str(x.get("ContractMonth(Week)", "")))
-            target_row = valid_rows[0]
-            last_val = float(str(target_row["Last"]).replace(",", "").strip())
-            diff_str = str(target_row.get("Change", "0")).replace(",", "").strip()
-            pct_str = str(target_row.get("%", "0")).replace("%", "").replace(",", "").strip()
-            diff_val = float(diff_str) if diff_str not in ("", "-") else 0.0
-            pct_val = float(pct_str) if pct_str not in ("", "-") else 0.0
-            trend = "up" if diff_val > 0 else ("down" if diff_val < 0 else "flat")
-            return {
-                "value": f"{last_val:,.0f}",
-                "unit": "點",
-                "badge": f"{badge_prefix}{diff_val:+,.0f}點 ({pct_val:+.2f}%)",
-                "trend": trend,
-                "is_extreme": abs(pct_val) >= 2.0,
-            }
-        raise ValueError(f"OpenAPI date does not match {expected_ymd} (avoiding stale data)")
-    except Exception as e:
-        print(f"[WARN] TAIFEX OpenAPI night fallback skipped: {e}")
+        print(f"[WARN] TAIFEX CSV night failed: {e}")
 
     return {
         "value": "待更新",
@@ -499,6 +499,8 @@ def fetch_taifex_night():
 
 
 def fetch_all_market_data():
+    print("Fetching market data...")
+    tw_idx = fetch_twse_index()
     return {
         "us_indices": [
             fetch_quote("^DJI", "道瓊工業", is_us=True, show_pts=True),
@@ -516,21 +518,24 @@ def fetch_all_market_data():
             fetch_quote("^VIX", "VIX 恐慌指數", is_us=False),
         ],
         "tw_night": fetch_taifex_night(),
-        "tw_index": fetch_twse_index(),
+        "tw_index": tw_idx,
         "nikkei": fetch_quote("^N225", "日經 225", is_us=False, show_pts=False),
         "tw_spot": fetch_twse_spot(),
-        "tw_oi": fetch_taifex_foreign_oi(),
+        "tw_oi": fetch_taifex_foreign_oi(expected_md=tw_idx.get("date")),
     }
 
 
 def fetch_rss_news(max_items=24):
+    print("Fetching RSS news...")
     cutoff = now_utc - datetime.timedelta(hours=24)
     items = []
     seen_titles = set()
 
     for default_source, url in RSS_FEEDS:
         try:
-            feed = feedparser.parse(url)
+            r = requests.get(url, headers=HTTP_HEADERS, timeout=12)
+            r.raise_for_status()
+            feed = feedparser.parse(r.content)
             for entry in feed.entries[:18]:
                 raw_title = html.unescape(entry.get("title", "")).strip()
                 if not raw_title or raw_title in seen_titles:
@@ -660,7 +665,9 @@ def fetch_tw_event_previews(max_items=10):
     previews = []
     seen = set()
     try:
-        feed = feedparser.parse(TW_EVENT_PREVIEW_RSS)
+        r = requests.get(TW_EVENT_PREVIEW_RSS, headers=HTTP_HEADERS, timeout=12)
+        r.raise_for_status()
+        feed = feedparser.parse(r.content)
         for entry in feed.entries[:18]:
             raw_title = html.unescape(entry.get("title", "")).strip()
             if not raw_title or raw_title in seen:
@@ -820,6 +827,7 @@ def render_and_screenshot(payload):
     rendered_html = docs_dir / "index.html"
     rendered_html.write_text(html_content, encoding="utf-8")
 
+    date_file = f"{now_tw.strftime('%Y-%m-%d')}.png"
     with sync_playwright() as p:
         browser = p.chromium.launch()
         page = browser.new_page(viewport={"width": 760, "height": 100}, device_scale_factor=2)
@@ -828,10 +836,12 @@ def render_and_screenshot(payload):
         page.wait_for_timeout(500)
         card = page.locator("#brief-card")
         card.screenshot(path=str(docs_dir / "latest.png"))
+        card.screenshot(path=str(docs_dir / date_file))
         browser.close()
 
     meta = {
         "date": now_tw.strftime("%Y-%m-%d"),
+        "image_file": date_file,
         "timestamp": int(now_tw.timestamp()),
         "mode": payload.get("mode_label", "精簡版"),
         "ai_fallback": payload.get("ai_fallback", False),
