@@ -292,7 +292,21 @@ def _format_oi_result(net_oi, d_fmt):
 def fetch_taifex_foreign_oi(expected_md=None):
     """比對 OpenAPI 與 CSV 日期，取最新者"""
     candidates = []
-
+# 0. 優先讀取前一晚抓好的快取 data/foreign_oi.json
+    cache_path = Path("data/foreign_oi.json")
+    if cache_path.exists():
+        try:
+            cached = json.loads(cache_path.read_text(encoding="utf-8"))
+            c_date = str(cached.get("date", "")).replace("-", "")
+            c_md = str(cached.get("date_md", ""))
+            c_net = int(cached["net"])
+            if len(c_date) == 8 and c_md:
+                candidates.append((c_date, c_net, c_md))
+                if expected_md and c_md == expected_md:
+                    print(f"[INFO] Foreign OI loaded from cache: {c_md} ({c_net:,})")
+                    return _format_oi_result(c_net, c_md)
+        except Exception as e:
+            print(f"[WARN] Failed to read foreign_oi.json cache: {e}")
     try:
         r = requests.get(
             "https://openapi.taifex.com.tw/v1/MarketDataOfMajorInstitutionalTradersDetailsOfFuturesContractsBytheDate",
