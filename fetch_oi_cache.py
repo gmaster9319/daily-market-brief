@@ -114,4 +114,5 @@ def main():
     print(f"[WARN] All attempts failed (last error: {last_err}). Exiting cleanly without breaking schedule.")
 
 
-if
+if __name__ == "__main__":
+    main()
