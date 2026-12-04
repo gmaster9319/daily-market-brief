@@ -41,44 +41,46 @@ def parse_taifex_html(html_text):
     y, m, d = int(date_m.group(1)), int(date_m.group(2)), int(date_m.group(3))
     page_date = f"{y:04d}-{m:02d}-{d:02d}"
 
-    # 2. 定位「臺股期貨」區塊後的第一個「外資」列
-    tx_idx = html_text.find("臺股期貨")
-    if tx_idx == -1:
-        tx_idx = html_text.find("台股期貨")
-    if tx_idx == -1:
-        raise ValueError("頁面找不到臺股期貨區塊（可能為非交易日或格式變更）")
+    # 2. 逐列掃描表格 <tr>，避開頁面上方的下拉選單 <option>
+    rows = re.findall(r"<tr[^>]*>([\s\S]*?)</tr>", html_text, flags=re.IGNORECASE)
+    in_tx = False
+    for row_html in rows:
+        cells = re.findall(r"<t[dh][^>]*>([\s\S]*?)</t[dh]>", row_html, flags=re.IGNORECASE)
+        clean_cells = [
+            re.sub(r"\s+", "", html.unescape(re.sub(r"<[^>]+>", "", c)))
+            for c in cells
+        ]
+        if not clean_cells:
+            continue
 
-    sub = html_text[tx_idx:tx_idx + 12000]
-    row_m = re.search(r"<tr[^>]*>[\s\S]*?外資[\s\S]*?</tr>", sub)
-    if not row_m:
-        raise ValueError("臺股期貨區塊內找不到外資列")
+        # 遇到「臺股期貨」那一列，標記進入台指期區塊
+        if any(c in ("臺股期貨", "台股期貨") for c in clean_cells):
+            in_tx = True
 
-    cells = re.findall(r"<td[^>]*>([\s\S]*?)</td>", row_m.group(0))
-    clean_cells = [
-        re.sub(r"\s+", "", html.unescape(re.sub(r"<[^>]+>", "", c)))
-        for c in cells
-    ]
+        # 在台指期區塊內找到「外資」列
+        if in_tx and any("外資" in c for c in clean_cells):
+            idx = next(i for i, c in enumerate(clean_cells) if "外資" in c)
+            if len(clean_cells) <= idx + 11:
+                raise ValueError(f"外資列欄位數不足：{clean_cells}")
 
-    # 外資列欄位：[外資, 交易多口, 交易多額, 交易空口, 交易空額, 交易淨口, 交易淨額, 未平倉多口, 未平倉多額, 未平倉空口, 未平倉空額, 未平倉淨口, 未平倉淨額]
-    if len(clean_cells) < 12:
-        raise ValueError(f"外資列欄位數不足：{clean_cells}")
+            long_oi = int(clean_cells[idx + 7].replace(",", ""))
+            short_oi = int(clean_cells[idx + 9].replace(",", ""))
+            net_oi = int(clean_cells[idx + 11].replace(",", ""))
 
-    long_oi = int(clean_cells[7].replace(",", ""))
-    short_oi = int(clean_cells[9].replace(",", ""))
-    net_oi = int(clean_cells[11].replace(",", ""))
+            # 內建驗算防呆：確保欄位沒有位移
+            if long_oi - short_oi != net_oi:
+                raise ValueError(f"欄位驗算不符：long({long_oi}) - short({short_oi}) != net({net_oi})")
 
-    # 內建驗算防呆：確保欄位沒有位移
-    if long_oi - short_oi != net_oi:
-        raise ValueError(f"欄位驗算不符：long({long_oi}) - short({short_oi}) != net({net_oi})")
+            return {
+                "date": page_date,
+                "date_md": f"{m:02d}/{d:02d}",
+                "long": long_oi,
+                "short": short_oi,
+                "net": net_oi,
+                "updated_at": NOW_TW.isoformat(),
+            }
 
-    return {
-        "date": page_date,
-        "date_md": f"{m:02d}/{d:02d}",
-        "long": long_oi,
-        "short": short_oi,
-        "net": net_oi,
-        "updated_at": NOW_TW.isoformat(),
-    }
+    raise ValueError("表格內找不到臺股期貨的外資列（可能為非交易日或格式變更）")
 
 
 def main():
@@ -112,5 +114,4 @@ def main():
     print(f"[WARN] All attempts failed (last error: {last_err}). Exiting cleanly without breaking schedule.")
 
 
-if __name__ == "__main__":
-    main()
+if
